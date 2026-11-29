@@ -1,24 +1,23 @@
 /**
  * Funscript Upload — UI plugin
  *
- * Injects an "Upload funscript" button into the scene detail toolbar.
+ * Injects an "Upload funscripts" button into the scene detail toolbar.
  * When clicked:
- *   1. Opens a file picker restricted to .funscript files.
- *   2. Shows a dialog: if the scene is already interactive it asks to
- *      confirm-replace; either way it shows a "Generate heatmap after upload"
- *      checkbox so the user can opt into immediate heatmap generation.
- *   3. Reads the file, base64-encodes it, and calls runPluginTask with the
- *      payload, scene_id, overwrite flag, and generate_after flag.
- *   4. Polls the job queue and shows a status toast when the task completes.
+ *   1. Opens a file picker for one or more .funscript files.
+ *   2. Asks the plugin (mode "list") which axis each filename targets
+ *      (`<name>.roll.funscript` -> roll, no suffix -> main) and which of
+ *      those files already exist next to the video.
+ *   3. Shows the plan; existing files are only replaced when their
+ *      "Replace" box is ticked.
+ *   4. Sends the chosen files in one runPluginOperation call (mode
+ *      "upload") and shows a toast with the result.
  *
- * Requires: CommunityScriptsUILibrary (provides csLib.PathElementListener
- * and csLib.callGQL).
+ * Requires: CommunityScriptsUILibrary (provides csLib.PathElementListener).
  */
 (function () {
   "use strict";
 
   const PLUGIN_ID = "funscript_upload";
-  const TASK_NAME = "Upload Funscript";
   const BUTTON_ID = "funscript-upload-btn";
   const MAX_FILE_SIZE_BYTES = 20 * 1024 * 1024; // 20 MB client-side guard
 
@@ -37,65 +36,58 @@
 
   // -------------------------------------------------------------------------
   // GraphQL helpers
+  //
+  // csLib.callGQL drops the GraphQL "errors" array, and the plugin reports
+  // failures (EXISTS, invalid funscript) as errors, so this file posts to
+  // /graphql itself.
   // -------------------------------------------------------------------------
 
+  function graphqlUrl() {
+    const base = document.querySelector("base");
+    const href = (base && base.getAttribute("href")) || "/";
+    return href.replace(/\/?$/, "/") + "graphql";
+  }
+
   async function gql(query, variables) {
-    return csLib.callGQL({ query, variables: variables || {} });
-  }
-
-  async function getSceneInteractive(sceneId) {
-    const data = await gql(
-      `query FindScene($id: ID!) { findScene(id: $id) { interactive } }`,
-      { id: sceneId }
-    );
-    return !!(data && data.findScene && data.findScene.interactive);
-  }
-
-  async function runPluginTask(sceneId, payloadB64, overwrite) {
-    const data = await gql(
-      `mutation RunPluginTask(
-          $plugin_id: ID!
-          $task_name: String!
-          $args_map: Map
-        ) {
-          runPluginTask(
-            plugin_id: $plugin_id
-            task_name: $task_name
-            args_map: $args_map
-          )
-        }`,
-      {
-        plugin_id: PLUGIN_ID,
-        task_name: TASK_NAME,
-        args_map: {
-          mode: "upload",
-          scene_id: String(sceneId),
-          payload_b64: payloadB64,
-          overwrite: !!overwrite,
-        },
-      }
-    );
-    return data && data.runPluginTask;
-  }
-
-  async function pollJob(jobId, timeoutMs) {
-    const deadline = Date.now() + (timeoutMs || 120000);
-    while (Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 800));
-      const data = await gql(
-        `query Jobs { jobQueue { id status description error } }`
-      );
-      const queue = (data && data.jobQueue) || [];
-      const job = queue.find((j) => j.id === jobId);
-      if (!job) {
-        // Job has cleared the queue — treat as finished.
-        return { status: "FINISHED", error: null };
-      }
-      if (["FINISHED", "CANCELLED", "FAILED"].includes(job.status)) {
-        return job;
-      }
+    const res = await fetch(graphqlUrl(), {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ query, variables: variables || {} }),
+    });
+    let body;
+    try {
+      body = await res.json();
+    } catch (e) {
+      throw new Error(`HTTP ${res.status} from Stash`);
     }
-    return { status: "TIMEOUT", error: "job did not complete within timeout" };
+    if (body.errors && body.errors.length) {
+      throw new Error(body.errors.map((e) => e.message).join("; "));
+    }
+    return body.data;
+  }
+
+  // Runs the plugin synchronously and returns its "output" value.
+  async function runPluginOperation(args) {
+    const data = await gql(
+      `mutation RunPluginOperation($plugin_id: ID!, $args: Map) {
+          runPluginOperation(plugin_id: $plugin_id, args: $args)
+        }`,
+      { plugin_id: PLUGIN_ID, args }
+    );
+    return data && data.runPluginOperation;
+  }
+
+  function listScripts(sceneId, names) {
+    return runPluginOperation({
+      mode: "list",
+      scene_id: String(sceneId),
+      names: names || [],
+    });
+  }
+
+  function axisLabel(entry) {
+    return entry.suffix ? `${entry.suffix} (${entry.axis})` : "main (stroke)";
   }
 
   // -------------------------------------------------------------------------
@@ -133,57 +125,122 @@
   }
 
   // -------------------------------------------------------------------------
-  // Confirm-replace dialog
+  // Upload plan dialog
   //
-  // Only shown when the scene is already interactive (an existing funscript
-  // would be overwritten). For brand-new uploads the upload proceeds without
-  // a confirmation step. The "generate heatmap after upload" behavior is
-  // controlled by the plugin setting (Settings → Plugins → Funscript Upload),
-  // not a per-upload toggle.
+  // One row per selected file: the detected axis, the file it will be
+  // written to, and a "Replace" checkbox when that file already exists
+  // (unchecked by default; unchecked rows are skipped). Also lists the
+  // scripts the scene already has.
   //
-  // Resolves to true if the user confirmed replacement, false if cancelled.
+  // Resolves to the plan rows to upload (each with .overwrite), or null if
+  // the user cancelled.
   // -------------------------------------------------------------------------
 
-  function confirmReplace() {
+  function el(tag, css, text) {
+    const node = document.createElement(tag);
+    if (css) node.style.cssText = css;
+    if (text != null) node.textContent = text;
+    return node;
+  }
+
+  function confirmPlan(listing) {
     return new Promise((resolve) => {
-      const overlay = document.createElement("div");
-      overlay.style.cssText =
+      const overlay = el(
+        "div",
         "position:fixed;inset:0;z-index:10000;background:rgba(0,0,0,0.6);" +
-        "display:flex;align-items:center;justify-content:center";
-
-      const box = document.createElement("div");
-      box.style.cssText =
+          "display:flex;align-items:center;justify-content:center"
+      );
+      const box = el(
+        "div",
         "background:#2c2f33;color:#fff;padding:24px 28px;border-radius:8px;" +
-        "max-width:440px;width:90%;font-size:14px;line-height:1.5";
+          "max-width:640px;width:92%;font-size:14px;line-height:1.5;" +
+          "max-height:85vh;overflow:auto"
+      );
+      box.appendChild(el("h5", "margin:0 0 12px", "Upload funscripts"));
 
-      const msg = document.createElement("p");
-      msg.textContent =
-        "This scene already has a funscript (it is marked interactive). " +
-        "Do you want to replace the existing funscript?";
-      msg.style.marginBottom = "20px";
-      box.appendChild(msg);
+      const existing = listing.existing || [];
+      box.appendChild(
+        el(
+          "p",
+          "margin:0 0 12px;color:#bbb",
+          existing.length
+            ? "This scene has: " +
+                existing.map((e) => `${axisLabel(e)} — ${e.name}`).join(", ")
+            : "This scene has no scripts yet."
+        )
+      );
 
-      const btnRow = document.createElement("div");
-      btnRow.style.cssText = "display:flex;gap:10px;justify-content:flex-end";
+      const plan = listing.plan || [];
+      const byAxis = {};
+      plan.forEach((p) => (byAxis[p.axis] = (byAxis[p.axis] || 0) + 1));
+      const duplicate = plan.some((p) => byAxis[p.axis] > 1);
 
-      const cancelBtn = document.createElement("button");
-      cancelBtn.textContent = "Cancel";
+      const table = el("table", "width:100%;border-collapse:collapse;margin-bottom:16px");
+      const head = el("tr");
+      ["File", "Axis", "Writes", ""].forEach((h) =>
+        head.appendChild(el("th", "text-align:left;padding:4px 6px;border-bottom:1px solid #555", h))
+      );
+      table.appendChild(head);
+
+      const checks = [];
+      plan.forEach((p) => {
+        const row = el("tr");
+        const cell = (text, css) =>
+          row.appendChild(el("td", "padding:4px 6px;word-break:break-all;" + (css || ""), text));
+        cell(p.name);
+        cell(axisLabel(p), byAxis[p.axis] > 1 ? "color:#e74c3c" : "");
+        cell(p.target_name);
+        const last = el("td", "padding:4px 6px;white-space:nowrap");
+        if (p.exists) {
+          const label = el("label", "margin:0;cursor:pointer;color:#f0ad4e");
+          const cb = el("input", "margin-right:4px");
+          cb.type = "checkbox";
+          label.appendChild(cb);
+          label.appendChild(document.createTextNode("Replace"));
+          last.appendChild(label);
+          checks.push({ p, cb });
+        } else {
+          last.textContent = "new";
+          checks.push({ p, cb: null });
+        }
+        row.appendChild(last);
+        table.appendChild(row);
+      });
+      box.appendChild(table);
+
+      if (duplicate) {
+        box.appendChild(
+          el(
+            "p",
+            "color:#e74c3c;margin:0 0 12px",
+            "Two files map to the same axis. Select one file per axis."
+          )
+        );
+      }
+
+      const btnRow = el("div", "display:flex;gap:10px;justify-content:flex-end");
+      const cancelBtn = el("button", "", "Cancel");
       cancelBtn.className = "btn btn-secondary";
       cancelBtn.onclick = () => {
         overlay.remove();
-        resolve(false);
+        resolve(null);
       };
-      btnRow.appendChild(cancelBtn);
-
-      const replaceBtn = document.createElement("button");
-      replaceBtn.textContent = "Replace";
-      replaceBtn.className = "btn btn-danger";
-      replaceBtn.onclick = () => {
+      const okBtn = el("button", "", "Upload");
+      okBtn.className = "btn btn-primary";
+      const chosen = () => checks.filter((c) => !c.cb || c.cb.checked);
+      const refresh = () => {
+        const n = chosen().length;
+        okBtn.disabled = duplicate || n === 0;
+        okBtn.textContent = n === plan.length ? "Upload" : `Upload ${n} of ${plan.length}`;
+      };
+      checks.forEach((c) => c.cb && c.cb.addEventListener("change", refresh));
+      okBtn.onclick = () => {
         overlay.remove();
-        resolve(true);
+        resolve(chosen().map((c) => ({ ...c.p, overwrite: !!c.cb })));
       };
-      btnRow.appendChild(replaceBtn);
-
+      refresh();
+      btnRow.appendChild(cancelBtn);
+      btnRow.appendChild(okBtn);
       box.appendChild(btnRow);
       overlay.appendChild(box);
       document.body.appendChild(overlay);
@@ -211,83 +268,83 @@
   // Main upload flow
   // -------------------------------------------------------------------------
 
-  async function handleFileSelected(file, sceneId) {
-    if (!file) return;
+  async function handleFilesSelected(fileList, sceneId) {
+    const files = Array.from(fileList || []);
+    if (!files.length) return;
 
-    if (!file.name.endsWith(".funscript")) {
-      showToast("Please select a .funscript file.", "error");
+    const notScripts = files.filter((f) => !f.name.toLowerCase().endsWith(".funscript"));
+    if (notScripts.length) {
+      showToast("Not a .funscript file: " + notScripts.map((f) => f.name).join(", "), "error");
       return;
     }
-
-    if (file.size > MAX_FILE_SIZE_BYTES) {
+    const tooBig = files.filter((f) => f.size > MAX_FILE_SIZE_BYTES);
+    if (tooBig.length) {
       showToast(
-        `File is too large (${(file.size / 1024 / 1024).toFixed(1)} MB). Maximum is 20 MB.`,
+        "Too large (maximum is 20 MB per file): " +
+          tooBig.map((f) => `${f.name} (${(f.size / 1024 / 1024).toFixed(1)} MB)`).join(", "),
         "error"
       );
       return;
     }
 
-    // Check if scene is already interactive — if so, confirm replacement first.
-    let isInteractive = false;
+    let listing;
     try {
-      isInteractive = await getSceneInteractive(sceneId);
+      listing = await listScripts(
+        sceneId,
+        files.map((f) => f.name)
+      );
     } catch (e) {
-      // Non-fatal — proceed as if not interactive.
-      console.warn("[funscript_upload] could not check interactive state:", e);
+      showToast("Could not read the scene's scripts: " + e.message, "error");
+      return;
+    }
+    if (!listing || !listing.plan) {
+      showToast("Funscript Upload plugin returned no plan.", "error");
+      return;
     }
 
-    if (isInteractive) {
-      const ok = await confirmReplace();
-      if (!ok) return;
-    }
+    const chosen = await confirmPlan(listing);
+    if (!chosen || !chosen.length) return;
 
-    // Encode the file.
-    let payloadB64;
+    const byName = new Map(files.map((f) => [f.name, f]));
+    let payload;
     try {
-      payloadB64 = await readFileAsBase64(file);
+      payload = await Promise.all(
+        chosen.map(async (p) => ({
+          name: p.name,
+          payload_b64: await readFileAsBase64(byName.get(p.name)),
+          overwrite: p.overwrite,
+        }))
+      );
     } catch (e) {
       showToast("Failed to read file: " + e.message, "error");
       return;
     }
 
-    showToast("Uploading funscript…", "info");
+    showToast(
+      chosen.length === 1 ? "Uploading funscript…" : `Uploading ${chosen.length} funscripts…`,
+      "info"
+    );
 
-    // Launch the backend task.
-    let jobId;
+    let result;
     try {
-      jobId = await runPluginTask(sceneId, payloadB64, isInteractive);
+      result = await runPluginOperation({
+        mode: "upload",
+        scene_id: String(sceneId),
+        files: payload,
+      });
     } catch (e) {
-      showToast("Failed to start upload task: " + e.message, "error");
+      showToast("Upload failed: " + e.message, "error");
       return;
     }
 
-    if (!jobId) {
-      showToast("Upload task did not return a job ID.", "error");
-      return;
+    const written = (result && result.files) || [];
+    const labels = written.map(axisLabel);
+    let msg = "Uploaded " + (labels.length ? labels.join(", ") : "nothing") + ".";
+    if (result && result.target && !result.scan_job) {
+      msg += " Rescan the folder to mark the scene interactive.";
     }
-
-    // Poll until the job completes.
-    let job;
-    try {
-      job = await pollJob(jobId, 120000);
-    } catch (e) {
-      showToast("Error while waiting for task: " + e.message, "error");
-      return;
-    }
-
-    if (job.status === "FINISHED" && !job.error) {
-      showToast("Funscript uploaded successfully.", "success");
-    } else if (job.status === "TIMEOUT") {
-      showToast(
-        "The upload task is taking longer than expected. Check the Tasks log.",
-        "info"
-      );
-    } else {
-      showToast(
-        "Upload failed: " + (job.error || job.status),
-        "error"
-      );
-    }
+    showToast(msg, "success");
+    refreshButtonTitle(sceneId);
   }
 
   // -------------------------------------------------------------------------
@@ -317,11 +374,13 @@
     const fileInput = document.createElement("input");
     fileInput.type = "file";
     fileInput.accept = ".funscript";
+    fileInput.multiple = true;
     fileInput.style.display = "none";
     fileInput.id = BUTTON_ID + "-input";
     fileInput.addEventListener("change", () => {
-      const file = fileInput.files && fileInput.files[0];
-      if (file) handleFileSelected(file, sceneId);
+      if (fileInput.files && fileInput.files.length) {
+        handleFilesSelected(fileInput.files, sceneId);
+      }
       // Reset so the same file can be re-selected.
       fileInput.value = "";
     });
@@ -336,7 +395,7 @@
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "minimal btn btn-secondary";
-    btn.title = "Upload funscript";
+    btn.title = "Upload funscripts (main and axis files)";
     btn.innerHTML = ICON_SVG;
     btn.addEventListener("click", () => fileInput.click());
 
@@ -350,6 +409,24 @@
     } else {
       group.appendChild(wrapper);
     }
+    refreshButtonTitle(sceneId);
+  }
+
+  // Shows the scene's existing scripts in the button tooltip.
+  async function refreshButtonTitle(sceneId) {
+    let listing;
+    try {
+      listing = await listScripts(sceneId);
+    } catch (e) {
+      console.warn("[funscript_upload] could not list scripts:", e);
+      return;
+    }
+    const btn = document.querySelector(`#${BUTTON_ID} button`);
+    if (!btn || getSceneIdFromUrl() !== String(sceneId)) return;
+    const existing = (listing && listing.existing) || [];
+    btn.title =
+      "Upload funscripts (main and axis files)" +
+      (existing.length ? "\nHas: " + existing.map(axisLabel).join(", ") : "\nNo scripts yet");
   }
 
   // -------------------------------------------------------------------------

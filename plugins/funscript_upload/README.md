@@ -1,8 +1,8 @@
 # Funscript Upload
 
-Adds an **Upload funscript** icon button to the scene detail page in the Stash UI.
+Adds an **Upload funscripts** icon button to the scene detail page in the Stash UI.
 
-Pick a `.funscript` file from your local device — the plugin writes it next to the video with the correct basename, triggers a metadata scan so Stash marks the scene **interactive**, and optionally kicks off heatmap generation immediately.
+Pick one or more `.funscript` files from your device. The plugin writes each one next to the video under the video's basename, with an axis suffix for multi-axis scripts (`.roll`, `.pitch`, `.twist`, and so on). When the main script changes, it triggers a metadata scan so Stash marks the scene **interactive**, and it can also start heatmap generation.
 
 No more manually copying files via SMB or filebrowser.
 
@@ -29,21 +29,50 @@ No more manually copying files via SMB or filebrowser.
 
 ## Usage
 
-1. Navigate to any scene's detail page (`/scenes/<id>`).
-2. Click the **file-arrow-up icon** in the scene toolbar (the upload icon sits alongside the other icon buttons, before the operations menu).
-3. A dialog appears:
-   - If the scene is already interactive (a funscript exists), the dialog warns you and asks to confirm replacement.
-   - A **"Generate heatmap after upload"** checkbox (default: on) lets you opt into immediate heatmap generation. When checked, the plugin calls `metadataGenerate` for the scene (heatmap only — no covers, sprites, or previews are regenerated) right after the scan is triggered.
-4. Click **Upload** (or **Replace** if the scene is already interactive) to proceed, or **Cancel** to abort.
-5. The plugin validates, writes the file, triggers a metadata scan, and optionally triggers heatmap generation. A toast notification reports the outcome.
+1. Open a scene's detail page (`/scenes/<id>`). The button tooltip lists the scripts the scene already has.
+2. Click the **file-arrow-up icon** in the scene toolbar, next to the operations menu.
+3. Select one or more `.funscript` files, for example `Scene.funscript`, `Scene.roll.funscript`, and `Scene.pitch.funscript`.
+4. A dialog lists each file with its detected axis and the file it will write. It also lists the scripts already next to the video.
+   - A file that would replace an existing script has a **Replace** box, unchecked by default. Files left unchecked are skipped.
+   - If two selected files map to the same axis, upload is disabled until you pick one.
+5. Click **Upload**. A toast reports which axes were written.
 
-## "Generate heatmap after upload" toggle
+The plugin validates every selected file before it writes any of them. Each file is limited to 20 MB (configurable).
 
-The checkbox in the upload dialog controls whether `metadataGenerate` is called for the scene immediately after the file is written. The generate call is scoped to `interactiveHeatmapsSpeeds: true` only — it will not regenerate covers, sprites, previews, phashes, transcodes, or any other asset. If the generate call fails (e.g. Stash is busy), the task still succeeds and a warning is logged; you can run Generate manually from Settings → Tasks.
+## How files are named
 
-## How the file is named
+The destination name comes from the **scene video's basename**. The uploaded filename only selects the axis: its last dot-segment before `.funscript` is matched, ignoring case, against this table (MultiFunPlayer's naming). Anything else, including no segment, is the main script.
 
-The destination filename is derived from the **scene video's basename**, not the upload filename. For example, if the video is `/data/MyScene.mp4`, the funscript is written to `/data/MyScene.funscript` regardless of what you named the file on your computer.
+| Axis | Recognized suffixes | Written as |
+|---|---|---|
+| L0 stroke (main) | none, `stroke`, `L0`, `up` | `<video stem>.funscript` |
+| L1 surge | `surge`, `L1`, `forward` | `<video stem>.surge.funscript` |
+| L2 sway | `sway`, `L2`, `left` | `<video stem>.sway.funscript` |
+| R0 twist | `twist`, `R0`, `yaw` | `<video stem>.twist.funscript` |
+| R1 roll | `roll`, `R1` | `<video stem>.roll.funscript` |
+| R2 pitch | `pitch`, `R2` | `<video stem>.pitch.funscript` |
+| V0 vibrate | `vib`, `V0` | `<video stem>.vib.funscript` |
+| A0 valve | `valve`, `A0` | `<video stem>.valve.funscript` |
+| A1 suction | `suck`, `A1` | `<video stem>.suck.funscript` |
+| A2 lube | `lube`, `A2` | `<video stem>.lube.funscript` |
+
+For a video at `/data/MyScene.mp4`, uploading `download.roll.funscript` writes `/data/MyScene.roll.funscript`. If the scene already has a file for that axis under another recognized suffix (such as `MyScene.R1.funscript`), the upload replaces that file in place instead of adding a second roll script.
+
+Stash reads only the main script. Uploading axis files alone writes them without a rescan or heatmap generation.
+
+## Generate heatmap after upload
+
+The **Generate heatmap after upload** plugin setting controls whether `metadataGenerate` runs for the scene after the main script is written. The call sets only `interactiveHeatmapsSpeeds: true`, so covers, sprites, previews, phashes, and transcodes are not regenerated. If the generate call fails (for example, Stash is busy), the upload still succeeds and a warning is logged; run Generate from Settings → Tasks.
+
+## Plugin modes
+
+The UI calls the plugin through `runPluginOperation`, which returns the plugin's output and errors directly. The **Upload Funscript** task still accepts the original single-file arguments.
+
+| `mode` | Arguments | Result |
+|---|---|---|
+| `list` | `scene_id`, optional `names` (uploaded filenames) | `existing`: scripts next to the video, per axis. `plan`: axis, target, and whether it exists for each name. |
+| `upload` | `scene_id`, `files`: list of `{name, payload_b64, overwrite}` | Per-file `axis`, `target`, and `overwritten`, plus `scan_job` and `generate_job`. Fails with code `EXISTS` if a target exists and its `overwrite` is false. |
+| `upload` (legacy) | `scene_id`, `payload_b64`, `overwrite` | Writes the main script only. |
 
 ## Settings
 
@@ -53,9 +82,9 @@ The destination filename is derived from the **scene video's basename**, not the
 
 ## Security
 
-- The destination path is always derived from the **scene's video path** (from GraphQL), never from the upload filename — path traversal via the filename is impossible.
-- The file is written atomically (temp file + rename) so a failed upload cannot corrupt an existing script.
-- Overwrite only happens when the user explicitly confirms in the dialog.
+- The destination path comes from the **scene's video path** (from GraphQL) and a suffix from the fixed axis table. No text from the upload filename reaches the path, so the filename cannot cause path traversal.
+- Each file is written atomically (temp file + rename), so a failed upload cannot corrupt an existing script.
+- An existing script is replaced only when you tick its **Replace** box.
 
 ## Troubleshooting
 
@@ -64,5 +93,7 @@ The destination filename is derived from the **scene video's basename**, not the
 | Button does not appear | CommunityScriptsUILibrary not installed | Install it from the community source and reload plugins |
 | "scene has no associated files" error | Scene is not backed by a file (streaming-only?) | Scan the library so the file is registered |
 | Scene does not flip to interactive after upload | Scan did not complete or Stash version too old | Trigger a manual rescan from Settings → Tasks |
+| "Could not read the scene's scripts" | Stash older than v0.25 (no `runPluginOperation`) | Update Stash |
+| An axis file was uploaded as the main script | Its suffix is not in the axis table | Rename it with a recognized suffix, such as `.roll.funscript` |
 | "invalid funscript" error | File is not a valid funscript JSON | Check the file; it must have an `actions` array with `at`/`pos` entries |
 | Heatmap not generated after upload | Generate call failed (Stash busy) | Run Generate from Settings → Tasks manually |

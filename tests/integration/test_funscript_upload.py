@@ -259,3 +259,74 @@ def test_upload_without_overwrite_flag_rejected_when_file_exists(
             "funscript was silently overwritten when overwrite=false — plugin "
             "did not reject the upload"
         )
+
+
+def _run_operation(client: Any, args: dict[str, Any]) -> Any:
+    data = client.gql(
+        """
+        mutation Op($plugin_id: ID!, $args: Map) {
+          runPluginOperation(plugin_id: $plugin_id, args: $args)
+        }
+        """,
+        {"plugin_id": PLUGIN_ID, "args": args},
+    )
+    return data.get("runPluginOperation")
+
+
+@pytest.mark.usefixtures("plugin_installed")
+def test_upload_main_roll_pitch_in_one_operation(client, sandbox, seeded_scene):
+    """The UI path: three files in one runPluginOperation, then list them."""
+    scene_id = str(seeded_scene["id"])
+    files = _find_scene_files(client, scene_id)
+    assert files, "seeded scene must have at least one file"
+    video_path = Path(files[0]["path"])
+    stem = video_path.stem
+    main = video_path.with_suffix(".funscript")
+    roll = video_path.parent / f"{stem}.roll.funscript"
+    pitch = video_path.parent / f"{stem}.pitch.funscript"
+    sandbox.exec("rm", "-f", str(main), str(roll), str(pitch), check=False)
+
+    result = _run_operation(
+        client,
+        {
+            "mode": "upload",
+            "scene_id": scene_id,
+            "files": [
+                {"name": "dl.funscript", "payload_b64": _make_funscript_b64()},
+                {"name": "dl.roll.funscript", "payload_b64": _make_funscript_b64()},
+                {"name": "dl.pitch.funscript", "payload_b64": _make_funscript_b64()},
+            ],
+        },
+    )
+    assert result, f"no output\nsandbox logs:\n{sandbox.logs(tail=100)}"
+    assert [f["axis"] for f in result["files"]] == ["L0", "R1", "R2"]
+    assert result["scan_job"], "main script changed, so a scan must be queued"
+
+    for path in (main, roll, pitch):
+        cat = sandbox.exec("cat", str(path))
+        assert len(json.loads(cat.stdout)["actions"]) == 5, path
+
+    listing = _run_operation(
+        client,
+        {"mode": "list", "scene_id": scene_id, "names": ["x.roll.funscript", "x.twist.funscript"]},
+    )
+    assert [(e["axis"], e["name"]) for e in listing["existing"]] == [
+        ("L0", main.name),
+        ("R1", roll.name),
+        ("R2", pitch.name),
+    ]
+    assert [(p["axis"], p["exists"]) for p in listing["plan"]] == [("R1", True), ("R0", False)]
+
+    # A second upload of an existing axis without overwrite surfaces EXISTS as
+    # a GraphQL error and leaves the file alone.
+    sandbox.exec("sh", "-c", f'echo \'{{"actions":[{{"at":0,"pos":0}}]}}\' > {roll}')
+    with pytest.raises(Exception, match="already exists"):
+        _run_operation(
+            client,
+            {
+                "mode": "upload",
+                "scene_id": scene_id,
+                "files": [{"name": "dl.roll.funscript", "payload_b64": _make_funscript_b64()}],
+            },
+        )
+    assert len(json.loads(sandbox.exec("cat", str(roll)).stdout)["actions"]) == 1

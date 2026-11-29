@@ -1,6 +1,6 @@
 name: Funscript Upload
-description: Adds an "Upload funscript" button to the scene detail page. Pick a .funscript file from your local device, and the plugin writes it next to the video with the correct basename, then triggers a metadata scan so Stash marks the scene interactive and generates the heatmap.
-version: 0.3.0
+description: Adds an "Upload funscripts" button to the scene detail page. Pick the main .funscript and any axis files (.roll, .pitch, .twist, and so on); the plugin writes them next to the video under its basename and rescans when the main script changes, so Stash marks the scene interactive.
+version: 0.4.0
 url: https://github.com/pastelfinches/stash-plugins
 # requires: PythonDepManager
 
@@ -14,7 +14,7 @@ errLog: info
 
 tasks:
   - name: Upload Funscript
-    description: Receives a base64-encoded funscript from the UI, validates it, writes it next to the scene video, and triggers a metadata scan.
+    description: Receives base64-encoded funscripts from the UI, validates them, writes them next to the scene video, and triggers a metadata scan when the main script changed.
     defaultArgs:
       mode: upload
 

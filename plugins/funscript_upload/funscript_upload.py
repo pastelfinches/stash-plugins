@@ -1,20 +1,31 @@
 """Funscript Upload — Stash plugin task.
 
-Receives a base64-encoded funscript from the Stash UI, validates it,
-writes it atomically next to the scene video with the correct basename,
-and triggers a metadata scan so Stash detects the interactive file and
-flips the scene to interactive=true.
+Receives one or more base64-encoded funscripts from the Stash UI, validates
+them, writes each one atomically next to the scene video, and triggers a
+metadata scan when the main script changed so Stash detects the interactive
+file and flips the scene to interactive=true.
+
+Multi-axis scripts
+------------------
+Stash tracks one funscript per scene (``<stem>.funscript``). Players such as
+MultiFunPlayer and deck-relay find the other axes as siblings named
+``<stem>.<suffix>.funscript``. The uploaded filename's last dot-segment
+before ``.funscript`` selects the axis from ``AXES`` (for example
+``whatever.roll.funscript`` -> roll). A filename without a known suffix is
+the main (stroke) script.
 
 Security model
 --------------
-- The destination filename is derived ONLY from the scene's video
-  basename (via GraphQL), never from the user-supplied upload filename.
-- A path-traversal check confirms the computed destination sits inside
+- The destination filename is derived from the scene's video basename (via
+  GraphQL) plus a suffix taken from the fixed ``AXES`` table. The uploaded
+  filename only selects a table entry; none of its text reaches the path.
+- A path-traversal check confirms every computed destination sits inside
   the same directory as the video file.
-- Overwrite is only allowed when the UI explicitly passes overwrite=true
-  (set after the user has confirmed in the confirm-replace dialog).
-- The file is written to a `.tmp` sibling first, then atomically renamed
+- Overwrite is only allowed per file when the UI passes overwrite=true for
+  that file (set after the user has confirmed it in the upload dialog).
+- Each file is written to a `.tmp` sibling first, then atomically renamed
   via os.replace(), so a partial upload cannot corrupt an existing script.
+  All files are validated before the first one is written.
 """
 
 from __future__ import annotations
@@ -322,6 +333,105 @@ def derive_target_path(scene: dict[str, Any]) -> tuple[Path | None, str]:
 
 
 # ---------------------------------------------------------------------------
+# Axis suffixes (MultiFunPlayer naming, see docs/STASH_INTEGRATION.md)
+# ---------------------------------------------------------------------------
+
+# (axis id, suffix written to disk, every suffix recognised for the axis).
+# The stroke axis is the main script: it is written without a suffix.
+AXES: tuple[tuple[str, str | None, tuple[str, ...]], ...] = (
+    ("L0", None, ("stroke", "l0", "up")),
+    ("L1", "surge", ("surge", "l1", "forward")),
+    ("L2", "sway", ("sway", "l2", "left")),
+    ("R0", "twist", ("twist", "r0", "yaw")),
+    ("R1", "roll", ("roll", "r1")),
+    ("R2", "pitch", ("pitch", "r2")),
+    ("V0", "vib", ("vib", "v0")),
+    ("A0", "valve", ("valve", "a0")),
+    ("A1", "suck", ("suck", "a1")),
+    ("A2", "lube", ("lube", "a2")),
+)
+MAIN_AXIS = "L0"
+_AXIS_BY_SUFFIX: dict[str, str] = {
+    alias: axis for axis, _canon, aliases in AXES for alias in aliases
+}
+_CANONICAL_SUFFIX: dict[str, str | None] = {axis: canon for axis, canon, _ in AXES}
+_FUNSCRIPT_EXT = ".funscript"
+
+
+def axis_for_suffix(suffix: str) -> str | None:
+    """Return the axis id for *suffix* (case-insensitive), or None if unknown."""
+    return _AXIS_BY_SUFFIX.get(suffix.lower())
+
+
+def parse_upload_name(filename: str) -> str:
+    """Return the axis id the uploaded *filename* targets.
+
+    Only the basename counts. The last dot-segment before ``.funscript`` is
+    looked up in ``AXES``; anything unknown (or no segment at all) is the
+    main stroke script.
+    """
+    base = filename.replace("\\", "/").rsplit("/", 1)[-1]
+    if base.lower().endswith(_FUNSCRIPT_EXT):
+        base = base[: -len(_FUNSCRIPT_EXT)]
+    if "." not in base:
+        return MAIN_AXIS
+    return axis_for_suffix(base.rsplit(".", 1)[1]) or MAIN_AXIS
+
+
+def axis_target_path(main_target: Path, axis: str) -> Path:
+    """Return the canonical path for *axis* given the main script path."""
+    suffix = _CANONICAL_SUFFIX[axis]
+    if suffix is None:
+        return main_target
+    return main_target.parent / f"{main_target.stem}.{suffix}{_FUNSCRIPT_EXT}"
+
+
+def list_siblings(main_target: Path) -> dict[str, Path]:
+    """Map axis id -> existing script path for the scene of *main_target*.
+
+    Looks at ``<stem>.funscript`` and ``<stem>.<suffix>.funscript`` in the
+    video directory. The stem match is exact; the suffix match ignores case.
+    When several files name the same axis, the canonical name wins, then
+    the alphabetically first.
+    """
+    found: dict[str, Path] = {}
+    if main_target.is_file():
+        found[MAIN_AXIS] = main_target
+    prefix = main_target.stem + "."
+    try:
+        entries = sorted(main_target.parent.iterdir())
+    except OSError:
+        return found
+    for entry in entries:
+        name = entry.name
+        if not name.startswith(prefix) or not name.lower().endswith(_FUNSCRIPT_EXT):
+            continue
+        middle = name[len(prefix) : -len(_FUNSCRIPT_EXT)]
+        if not middle or "." in middle or not entry.is_file():
+            continue
+        axis = axis_for_suffix(middle)
+        if axis is None or axis == MAIN_AXIS:
+            # A ".stroke.funscript" sibling is not what Stash reads; the
+            # main script is always <stem>.funscript.
+            continue
+        if axis not in found or entry == axis_target_path(main_target, axis):
+            found[axis] = entry
+    return found
+
+
+def plan_target(main_target: Path, axis: str, siblings: dict[str, Path]) -> Path:
+    """Return where an upload for *axis* goes.
+
+    An existing sibling for the axis is replaced in place (so ``.R1`` stays
+    ``.R1`` and no second roll file appears); otherwise the canonical name
+    is used.
+    """
+    if axis == MAIN_AXIS:
+        return main_target
+    return siblings.get(axis) or axis_target_path(main_target, axis)
+
+
+# ---------------------------------------------------------------------------
 # Atomic file write
 # ---------------------------------------------------------------------------
 
@@ -343,6 +453,83 @@ def atomic_write(target: Path, data: bytes) -> None:
 # ---------------------------------------------------------------------------
 
 
+class UploadError(Exception):
+    """A user-facing upload failure; *code* lets the UI tell cases apart."""
+
+    def __init__(self, message: str, code: str | None = None):
+        super().__init__(message)
+        self.code = code
+
+
+def _coerce_bool(raw: Any) -> bool:
+    # Stash's Map scalar may serialise booleans as JSON booleans *or* as the
+    # string "true"/"false" depending on version.  Coerce defensively so that
+    # the string "false" is not misread as True.
+    if isinstance(raw, bool):
+        return raw
+    return str(raw).strip().lower() not in {"false", "0", "no", "", "none"}
+
+
+def _fail(err: str, code: str | None = None) -> NoReturn:
+    log.error(err)
+    out: dict[str, Any] = {"output": None, "error": err}
+    if code:
+        out["code"] = code
+    print(json.dumps(out))
+    sys.exit(1)
+
+
+def _upload_entries(args: dict[str, Any]) -> list[dict[str, Any]]:
+    """Normalise the request into a list of {name, payload_b64, overwrite}.
+
+    New callers send ``files``: a list of maps.  The original single-file
+    form (``payload_b64`` + ``overwrite``) is still accepted and treated as
+    the main script.
+    """
+    files = args.get("files")
+    if files is None:
+        payload_b64 = str(args.get("payload_b64") or "").strip()
+        if not payload_b64:
+            raise UploadError("payload_b64 is required")
+        return [
+            {
+                "name": str(args.get("filename") or "upload.funscript"),
+                "payload_b64": payload_b64,
+                "overwrite": _coerce_bool(args.get("overwrite", False)),
+            }
+        ]
+    if not isinstance(files, list) or not files:
+        raise UploadError("files must be a non-empty list")
+    entries: list[dict[str, Any]] = []
+    for idx, f in enumerate(files):
+        if not isinstance(f, dict):
+            raise UploadError(f"files[{idx}] must be a map")
+        name = str(f.get("name") or "").strip()
+        if not name:
+            raise UploadError(f"files[{idx}]: name is required")
+        payload_b64 = str(f.get("payload_b64") or "").strip()
+        if not payload_b64:
+            raise UploadError(f"{name}: payload_b64 is required")
+        entries.append(
+            {
+                "name": name,
+                "payload_b64": payload_b64,
+                "overwrite": _coerce_bool(f.get("overwrite", False)),
+            }
+        )
+    return entries
+
+
+def _resolve_main_target(stash: StashInterface, scene_id: str) -> tuple[dict[str, Any], Path]:
+    scene = find_scene(stash, scene_id)
+    if scene is None:
+        raise UploadError(f"scene {scene_id} not found")
+    target, path_err = derive_target_path(scene)
+    if target is None:
+        raise UploadError(path_err)
+    return scene, target
+
+
 def run_upload(
     stash: StashInterface,
     args: dict[str, Any],
@@ -352,143 +539,223 @@ def run_upload(
 
     Expected args keys
     ------------------
-    scene_id    : str  — Stash scene ID
-    payload_b64 : str  — base64-encoded funscript bytes
-    overwrite   : bool — caller confirmed replacing an existing script
+    scene_id : str  — Stash scene ID
+    files    : list — maps of {name, payload_b64, overwrite}; ``name`` is the
+                      uploaded filename and selects the axis (see ``AXES``)
 
-    Whether to run a heatmap-only generate after the scan is controlled by
-    the plugin setting ``generateAfterUpload`` (Settings → Plugins →
-    Funscript Upload), not by a per-upload argument.
+    Legacy single-file form: ``payload_b64`` + ``overwrite`` instead of
+    ``files``; it always targets the main script.
+
+    The metadata scan (and the optional heatmap generate, controlled by the
+    plugin setting ``generateAfterUpload``) only runs when the main script
+    was written. Stash does not read axis files.
     """
     scene_id: str = str(args.get("scene_id") or "").strip()
     if not scene_id:
-        log.error("upload task: scene_id is required")
-        print(json.dumps({"output": None, "error": "scene_id is required"}))
-        sys.exit(1)
+        _fail("scene_id is required")
+    try:
+        result = _do_upload(stash, scene_id, args, settings)
+    except UploadError as e:
+        _fail(str(e), e.code)
+    log.info(f"Scene {scene_id}: upload complete — {result}")
+    print(json.dumps({"output": result}))
 
-    payload_b64: str = str(args.get("payload_b64") or "").strip()
-    if not payload_b64:
-        log.error("upload task: payload_b64 is required")
-        print(json.dumps({"output": None, "error": "payload_b64 is required"}))
-        sys.exit(1)
 
-    # Stash's Map scalar may serialise booleans as JSON booleans *or* as the
-    # string "true"/"false" depending on version.  Coerce defensively so that
-    # the string "false" is not misread as True.
-    _overwrite_raw = args.get("overwrite", False)
-    overwrite: bool = (
-        _overwrite_raw
-        if isinstance(_overwrite_raw, bool)
-        else str(_overwrite_raw).strip().lower() not in {"false", "0", "no", ""}
-    )
+def _do_upload(
+    stash: StashInterface,
+    scene_id: str,
+    args: dict[str, Any],
+    settings: dict[str, Any],
+) -> dict[str, Any]:
+    entries = _upload_entries(args)
+    legacy = args.get("files") is None
+    max_bytes = settings["maxSizeMb"] * 1024 * 1024
     generate_after: bool = bool(settings.get("generateAfterUpload", False))
 
-    # 1. Decode the base64 payload.
-    try:
-        payload = base64.b64decode(payload_b64)
-    except Exception as e:
-        err = f"could not base64-decode payload: {e}"
-        log.error(err)
-        print(json.dumps({"output": None, "error": err}))
-        sys.exit(1)
-
-    log.info(f"Scene {scene_id}: received {len(payload)} bytes after base64-decode.")
-
-    # 2. Validate the funscript content.
-    max_bytes = settings["maxSizeMb"] * 1024 * 1024
-    ok, reason = validate_funscript(payload, max_bytes)
-    if not ok:
-        err = f"invalid funscript: {reason}"
-        log.error(err)
-        print(json.dumps({"output": None, "error": err}))
-        sys.exit(1)
-
-    log.info(f"Scene {scene_id}: funscript validation passed.")
+    # 1. Decode and validate every file before touching the disk.
+    seen_axes: dict[str, str] = {}
+    for entry in entries:
+        name = entry["name"]
+        try:
+            entry["payload"] = base64.b64decode(entry["payload_b64"], validate=False)
+        except Exception as e:
+            raise UploadError(f"{name}: could not base64-decode payload: {e}") from e
+        ok, reason = validate_funscript(entry["payload"], max_bytes)
+        if not ok:
+            raise UploadError(f"{name}: invalid funscript: {reason}")
+        axis = MAIN_AXIS if legacy else parse_upload_name(name)
+        if axis in seen_axes:
+            raise UploadError(
+                f"{name} and {seen_axes[axis]} both target axis {axis} — upload one of them"
+            )
+        seen_axes[axis] = name
+        entry["axis"] = axis
+        log.info(f"Scene {scene_id}: {name} ({len(entry['payload'])} bytes) -> axis {axis}")
     log.progress(0.25)
 
-    # 3. Resolve the scene's primary file path via GraphQL.
-    scene = find_scene(stash, scene_id)
-    if scene is None:
-        err = f"scene {scene_id} not found"
-        log.error(err)
-        print(json.dumps({"output": None, "error": err}))
-        sys.exit(1)
-
+    # 2. Resolve destinations from the scene's primary file.
+    scene, main_target = _resolve_main_target(stash, scene_id)
     already_interactive: bool = bool(scene.get("interactive"))
-
-    target, path_err = derive_target_path(scene)
-    if target is None:
-        log.error(path_err)
-        print(json.dumps({"output": None, "error": path_err}))
-        sys.exit(1)
-
-    log.info(f"Scene {scene_id}: target path is {target}")
+    siblings = list_siblings(main_target)
+    for entry in entries:
+        target = plan_target(main_target, entry["axis"], siblings)
+        if target.parent != main_target.parent:
+            raise UploadError(
+                f"computed target path {target} escapes the video directory "
+                f"{main_target.parent} — refusing to write"
+            )
+        entry["target"] = target
+        entry["existed"] = target.exists()
     log.progress(0.4)
 
-    # 4. Check for an existing file.
-    if target.exists() and not overwrite:
-        err = (
-            f"a funscript already exists at {target} "
-            "— pass overwrite=true to replace it"
+    # 3. Refuse the whole batch if any file would replace one unconfirmed.
+    blocked = [e for e in entries if e["existed"] and not e["overwrite"]]
+    if blocked:
+        paths = ", ".join(str(e["target"]) for e in blocked)
+        raise UploadError(
+            f"a funscript already exists at {paths} — pass overwrite=true to replace it",
+            code="EXISTS",
         )
-        log.error(err)
-        # Use a specific error code the UI can distinguish from a general failure.
-        print(json.dumps({"output": None, "error": err, "code": "EXISTS"}))
-        sys.exit(1)
 
-    # 5. Atomic write.
-    try:
-        atomic_write(target, payload)
-    except Exception as e:
-        err = f"failed to write funscript to {target}: {e}"
-        log.error(err)
-        print(json.dumps({"output": None, "error": err}))
-        sys.exit(1)
-
-    log.info(f"Scene {scene_id}: wrote funscript to {target}")
+    # 4. Atomic writes.
+    written: list[dict[str, Any]] = []
+    for entry in entries:
+        target = entry["target"]
+        try:
+            atomic_write(target, entry["payload"])
+        except Exception as e:
+            done = ", ".join(w["target"] for w in written) or "none"
+            raise UploadError(
+                f"failed to write funscript to {target}: {e} (already written: {done})"
+            ) from e
+        log.info(f"Scene {scene_id}: wrote {entry['axis']} script to {target}")
+        written.append(
+            {
+                "name": entry["name"],
+                "axis": entry["axis"],
+                "suffix": _CANONICAL_SUFFIX[entry["axis"]],
+                "target": str(target),
+                "overwritten": entry["existed"],
+            }
+        )
     log.progress(0.7)
 
-    # 6. Trigger a metadata scan so Stash detects the new file.
-    directory = str(target.parent)
-    job_id = trigger_scan(stash, directory)
-    if job_id:
-        log.info(
-            f"Scene {scene_id}: metadata scan triggered (job {job_id}) on {directory}"
-        )
-    else:
-        log.warning(
-            f"Scene {scene_id}: could not trigger metadata scan — "
-            "rescan the directory manually to enable interactive mode"
-        )
+    main_entry = next((w for w in written if w["axis"] == MAIN_AXIS), None)
 
-    log.progress(0.85)
-
-    # 7. Optionally trigger heatmap-only generate for the scene.
+    # 5. Rescan only when the main script changed; axis files are invisible
+    #    to Stash.
+    job_id: str | None = None
     generate_job_id: str | None = None
-    if generate_after:
-        generate_job_id = trigger_generate(stash, scene_id)
-        if generate_job_id:
-            log.info(
-                f"Scene {scene_id}: heatmap generation triggered (job {generate_job_id})"
-            )
+    if main_entry is not None:
+        directory = str(main_target.parent)
+        job_id = trigger_scan(stash, directory)
+        if job_id:
+            log.info(f"Scene {scene_id}: metadata scan triggered (job {job_id}) on {directory}")
         else:
             log.warning(
-                f"Scene {scene_id}: could not trigger heatmap generation — "
-                "run Generate from Settings → Tasks to generate the heatmap manually"
+                f"Scene {scene_id}: could not trigger metadata scan — "
+                "rescan the directory manually to enable interactive mode"
             )
+        log.progress(0.85)
+
+        if generate_after:
+            generate_job_id = trigger_generate(stash, scene_id)
+            if generate_job_id:
+                log.info(f"Scene {scene_id}: heatmap generation triggered (job {generate_job_id})")
+            else:
+                log.warning(
+                    f"Scene {scene_id}: could not trigger heatmap generation — "
+                    "run Generate from Settings → Tasks to generate the heatmap manually"
+                )
+    else:
+        log.info(f"Scene {scene_id}: main script unchanged — no rescan needed")
 
     log.progress(1.0)
-
-    result = {
+    return {
         "scene_id": scene_id,
-        "target": str(target),
+        "files": written,
+        "target": main_entry["target"] if main_entry else None,
         "was_interactive": already_interactive,
-        "overwritten": target.exists() and overwrite,
+        "overwritten": bool(main_entry and main_entry["overwritten"]),
         "scan_job": job_id,
         "generate_job": generate_job_id,
     }
-    log.info(f"Scene {scene_id}: upload complete — {result}")
-    print(json.dumps({"output": result}))
+
+
+# ---------------------------------------------------------------------------
+# List task
+# ---------------------------------------------------------------------------
+
+
+def run_list(stash: StashInterface, args: dict[str, Any]) -> None:
+    """Report the scene's existing scripts and, optionally, an upload plan.
+
+    Expected args keys
+    ------------------
+    scene_id : str        — Stash scene ID
+    names    : list[str]  — optional uploaded filenames to plan targets for
+
+    Output: ``{"scene_id", "main", "existing": [{axis, suffix, name, path,
+    size}], "plan": [{name, axis, suffix, target, exists}]}``.
+    """
+    scene_id: str = str(args.get("scene_id") or "").strip()
+    if not scene_id:
+        _fail("scene_id is required")
+    try:
+        _scene, main_target = _resolve_main_target(stash, scene_id)
+    except UploadError as e:
+        _fail(str(e), e.code)
+
+    siblings = list_siblings(main_target)
+    order = [axis for axis, _c, _a in AXES]
+    existing = []
+    for axis in sorted(siblings, key=order.index):
+        path = siblings[axis]
+        try:
+            size = path.stat().st_size
+        except OSError:
+            size = None
+        existing.append(
+            {
+                "axis": axis,
+                "suffix": _CANONICAL_SUFFIX[axis],
+                "name": path.name,
+                "path": str(path),
+                "size": size,
+            }
+        )
+
+    raw_names = args.get("names") or []
+    if not isinstance(raw_names, list):
+        raw_names = [raw_names]
+    plan = []
+    for raw in raw_names:
+        name = str(raw)
+        axis = parse_upload_name(name)
+        target = plan_target(main_target, axis, siblings)
+        plan.append(
+            {
+                "name": name,
+                "axis": axis,
+                "suffix": _CANONICAL_SUFFIX[axis],
+                "target": str(target),
+                "target_name": target.name,
+                "exists": target.exists(),
+            }
+        )
+
+    print(
+        json.dumps(
+            {
+                "output": {
+                    "scene_id": scene_id,
+                    "main": str(main_target),
+                    "existing": existing,
+                    "plan": plan,
+                }
+            }
+        )
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -517,13 +784,18 @@ def main() -> None:
     stash = StashInterface(conn)
     settings = load_settings(stash)
 
-    if mode == "upload":
+    runners = {
+        "upload": lambda: run_upload(stash, args, settings),
+        "list": lambda: run_list(stash, args),
+    }
+    runner = runners.get(mode)
+    if runner is not None:
         try:
-            run_upload(stash, args, settings)
+            runner()
         except SystemExit:
             raise
         except Exception as e:
-            log.error(f"Upload task failed: {e}")
+            log.error(f"{mode} task failed: {e}")
             print(json.dumps({"output": None, "error": str(e)}))
             sys.exit(1)
     else:
