@@ -1,0 +1,8 @@
+name: Strokedeck Link
+description: Drives strokedeck through deck-relay from the scene player, replacing Stash's Handy client. Does nothing where the relay is not routed (off the LAN), so Stash's own interactive client stays in place there. Needs Stash v0.29.0 or later.
+version: 0.1.0
+url: https://github.com/pastelfinches/stash-plugins
+
+ui:
+  javascript:
+    - strokedeck_link.js
