@@ -80,12 +80,12 @@ def _ensure_deps() -> None:
         ensure_import = None
     if ensure_import is not None:
         try:
-            ensure_import("stashapi>=0.1.5")
+            ensure_import("stashapi:stashapp-tools")
             if _deps_already_importable():
                 return
         except Exception:  # noqa: BLE001 — fall through to pip
             pass
-    _pip_install(sys.executable, ["stashapi>=0.1.5"])
+    _pip_install(sys.executable, ["stashapp-tools"])
 
 
 try:
@@ -109,9 +109,18 @@ PLUGIN_ID = "vr_preview_flatten"
 # upgrading library re-flattens from source on the next run.
 MARKER_SUFFIX = ".vr_flat_v2"
 
+# Slack on the marker's mtime check to absorb filesystem rounding. FAT32
+# rounds to 2s; SMB/NFS commonly to 1s; ext4/zfs/btrfs/xfs/APFS are
+# nanosecond. 2s covers everything realistic. The cost is a 2-second
+# window right after a flatten where a Generate run would not be detected
+# as stale — Generate takes far longer than that to complete, so the
+# overlap is essentially impossible in practice.
+_MTIME_GRANULARITY_S = 2.0
+
 DEFAULTS: dict[str, Any] = {
     "dryRun": False,
     "reprocess": False,
+    "autoFlatten": False,
     "limit": 0,
     # Source-based flattening runs ffmpeg against the raw 4K/8K source.
     # A single decoder can hold >1 GB of frame data; two concurrent workers
@@ -162,6 +171,7 @@ def load_settings(stash: StashInterface) -> dict[str, Any]:
 
     merged["dryRun"] = bool(merged.get("dryRun", False))
     merged["reprocess"] = bool(merged.get("reprocess", False))
+    merged["autoFlatten"] = bool(merged.get("autoFlatten", False))
 
     # limit is "0 means no limit". Everything else is a positive scene count.
     try:
@@ -462,7 +472,25 @@ def build_filter_graph(tags: set[str], settings: dict[str, Any]) -> str:
 
 
 def is_marked(preview_path: Path) -> bool:
-    return (preview_path.parent / f"{preview_path.name}{MARKER_SUFFIX}").exists()
+    """True if preview was flattened by us AND not subsequently overwritten.
+
+    Stash's "Generate → Preview" task rewrites the preview from source
+    without our filter chain, but it leaves the marker sidecar behind —
+    pure-existence check would falsely report the scene as still flattened
+    and skip it. Compare mtimes: marker must be at least as new as the
+    preview file (within filesystem rounding slack). Otherwise the preview
+    was regenerated after we marked it and needs another flatten pass.
+    """
+    marker = preview_path.parent / f"{preview_path.name}{MARKER_SUFFIX}"
+    if not marker.exists():
+        return False
+    try:
+        return (
+            marker.stat().st_mtime + _MTIME_GRANULARITY_S
+            >= preview_path.stat().st_mtime
+        )
+    except FileNotFoundError:
+        return False
 
 
 def write_marker(preview_path: Path) -> None:
@@ -914,6 +942,116 @@ def run_flatten(
     return summary
 
 
+def _fetch_scene_for_hook(
+    stash: StashInterface, scene_id: str
+) -> dict[str, Any] | None:
+    """Pull one scene with the same projection as the bulk task, so
+    `_process_scene` works on it without conditionals."""
+    query = """
+    query FindScene($id: ID!) {
+      findScene(id: $id) {
+        id
+        title
+        files {
+          path
+          duration
+          fingerprints { type value }
+        }
+        tags { id name }
+      }
+    }
+    """
+    data = stash.call_GQL(query, {"id": str(scene_id)})
+    if not data:
+        return None
+    return data.get("findScene")
+
+
+def run_hook(
+    stash: StashInterface, settings: dict[str, Any], args: dict[str, Any]
+) -> None:
+    """Handle a Scene.Update.Post hook for one scene.
+
+    Stash fires Scene.Update.Post on every scene mutation, the vast
+    majority of which aren't VR/AR. Skip non-matching scenes cheaply
+    (no source read, no ffmpeg) before falling through to _process_scene.
+    """
+    hook_ctx = args.get("hookContext") or {}
+    trigger = hook_ctx.get("type", "")
+
+    if trigger != "Scene.Update.Post":
+        log.debug(f"Hook skipped: unexpected trigger '{trigger}'")
+        print(json.dumps({"output": f"skipped: unexpected trigger '{trigger}'"}))
+        return
+
+    # Stash has no per-hook toggle, so the hook is opt-in through a setting.
+    # Off by default: it runs on every scene update and can start a
+    # multi-GB source decode for VR scenes.
+    if not settings["autoFlatten"]:
+        log.debug("Hook skipped: autoFlatten is off")
+        print(json.dumps({"output": "skipped: autoFlatten is off"}))
+        return
+
+    scene_id = hook_ctx.get("id")
+    if not scene_id:
+        log.error("Hook: hookContext.id missing")
+        print(json.dumps({"output": None, "error": "hookContext.id missing"}))
+        sys.exit(1)
+    sid = str(scene_id)
+
+    scene = _fetch_scene_for_hook(stash, sid)
+    if not scene:
+        msg = f"scene {sid} not found"
+        log.warning(f"Hook: {msg}")
+        print(json.dumps({"output": f"skipped: {msg}"}))
+        return
+
+    tag_names = {t.get("name") for t in (scene.get("tags") or []) if t.get("name")}
+    vr_tag = settings["virtualRealityTag"]
+    ar_tag = settings["augmentedRealityTag"]
+    is_vr_ar = (vr_tag and vr_tag in tag_names) or (ar_tag and ar_tag in tag_names)
+    if not is_vr_ar:
+        log.debug(f"Hook: scene {sid} has no VR/AR tag — skipping")
+        print(json.dumps({"output": f"skipped: scene {sid} not VR/AR"}))
+        return
+
+    if not settings["dryRun"]:
+        _ensure_ffmpeg(settings)
+
+    generated_path = get_generated_path(stash)
+    log.info(
+        f"Hook ({trigger}): VR/AR scene {sid} [{scene.get('title') or sid}]"
+    )
+
+    result = _process_scene(scene, settings, generated_path)
+    status = result["status"]
+    title = result["title"]
+
+    if status == "flattened":
+        msg = f"Scene {sid} [{title}]: flattened (vf='{result['filter']}')"
+        log.info(msg)
+        print(json.dumps({"output": msg}))
+    elif status == "would_process":
+        msg = f"Scene {sid} [{title}]: dry run — would flatten"
+        log.info(msg)
+        print(json.dumps({"output": msg}))
+    elif status == "partial":
+        msg = f"Scene {sid} [{title}]: mp4 flattened, webp transcode failed"
+        log.warning(msg)
+        print(json.dumps({"output": msg}))
+    elif status in {"skipped_marker", "no_preview", "no_source"}:
+        log.debug(f"Scene {sid}: {status}")
+        print(json.dumps({"output": f"skipped: {status}"}))
+    elif status == "failed":
+        err = result.get("errors") or [status]
+        log.error(f"Scene {sid}: {err[0]}")
+        print(json.dumps({"output": None, "error": f"scene {sid}: {err[0]}"}))
+        sys.exit(1)
+    else:
+        log.warning(f"Scene {sid}: unexpected status {status}")
+        print(json.dumps({"output": f"scene {sid}: {status}"}))
+
+
 def main() -> None:
     raw = sys.stdin.read()
     if not raw.strip():
@@ -938,17 +1076,26 @@ def main() -> None:
     log.debug(f"settings: {json.dumps({k: v for k, v in settings.items()})}")
     log.debug(f"argv: {shlex.join(sys.argv)}")
 
-    if mode != "flatten":
+    if mode == "flatten":
+        try:
+            summary = run_flatten(stash, settings)
+            print(json.dumps({"output": summary}))
+        except Exception as e:  # noqa: BLE001
+            log.error(f"Task failed: {e}")
+            print(json.dumps({"output": None, "error": str(e)}))
+            sys.exit(1)
+    elif mode == "hook":
+        try:
+            run_hook(stash, settings, args)
+        except SystemExit:
+            raise
+        except Exception as e:  # noqa: BLE001
+            log.error(f"Hook failed: {e}")
+            print(json.dumps({"output": None, "error": str(e)}))
+            sys.exit(1)
+    else:
         log.error(f"Unknown mode: {mode}")
         print(json.dumps({"output": None, "error": f"unknown mode: {mode}"}))
-        sys.exit(1)
-
-    try:
-        summary = run_flatten(stash, settings)
-        print(json.dumps({"output": summary}))
-    except Exception as e:  # noqa: BLE001
-        log.error(f"Task failed: {e}")
-        print(json.dumps({"output": None, "error": str(e)}))
         sys.exit(1)
 
 

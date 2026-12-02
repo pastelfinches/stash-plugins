@@ -58,7 +58,7 @@ A bad run at worst produces bad preview files. **Fix = Stash's "Generate → Pre
 
 1. **Dry Run first.** Turn on `dryRun`. Run the task. Read the "Filter usage breakdown" at the end — one line per unique filter string, with a scene count. Mis-tagged scenes show up as outliers (e.g. 3 scenes getting the fisheye filter when your library has no fisheye content → go fix those tags before a live run).
 2. **Turn off `dryRun`, set `limit: 5`.** Run for real. Spot-check the five flattened hover-previews in Stash's grid view. Confirm HereSphere / headset playback of those same scenes still works — if that breaks too, you've either found a bug or a mis-configuration in your Stash's source-file routing (the plugin cannot affect it, so investigate before continuing).
-3. **Raise `limit` to 50.** The `vr_flat` marker makes re-runs incremental; already-processed scenes are skipped.
+3. **Raise `limit` to 50.** The `.vr_flat_v2` marker makes re-runs incremental; already-processed scenes are skipped.
 4. **`limit: 0` for the full library.**
 
 If a run produces wrong-looking previews, don't panic — run Stash's "Generate → Preview" task (over the affected scenes, or the whole library) to rebuild them from source. Then adjust plugin settings and re-run this task.
@@ -76,11 +76,25 @@ Manual install: clone `plugins/vr_preview_flatten/` into Stash's `plugins/` fold
 
 ## Usage
 
-This is a **manual-only task** — there is no hook. Stash's own "Generate" task regenerates previews from the source, which will overwrite the flattened result, so running this on every scene update would just keep losing to Generate. Instead, run the task after any bulk preview generation.
+Two surfaces:
+
+**Bulk task — `Flatten VR Previews`.** Walks every VR/AR scene in the library. Use this for first-time onboarding, or to mop up after a Generate run.
 
 1. (Optional) Enable **Dry Run** to see per-scene filter graphs without modifying anything.
 2. **Settings → Tasks**, click **Flatten VR Previews**.
 3. The task lists a filter-usage breakdown at the end (how many scenes got which filter graph) — useful for catching mistagged scenes.
+
+**Hook — `Auto-flatten on Scene Update`.** Off by default; turn on **Auto-flatten on scene update** (`autoFlatten`) to use it. Fires on `Scene.Update.Post`. The vast majority of scene updates aren't VR/AR; the hook bails before touching ffmpeg in those cases. The path that actually runs ffmpeg is:
+
+1. Scene gains a `Virtual Reality` (or `Augmented Reality`) tag.
+2. The preview file already exists on disk (Stash's `Generate → Preview` has run at least once).
+3. Either there is no marker yet, or the preview was overwritten after the last marker (e.g. someone re-ran Generate on this scene).
+
+Quick-skip cases that exit before any ffmpeg work: scene not VR/AR, scene has no preview file yet, marker is still up-to-date with the preview. Stash fires `Scene.Update.Post` synchronously per scene, so 50 simultaneous tag edits queue 50 hooks rather than spawning 50 parallel ffmpeg jobs.
+
+Stash has no per-hook toggle, so with `autoFlatten` off the hook still runs on every scene update and exits after reading the plugin config. Stash queues one job per hook plugin per scene update, so a bulk Identify queues one short extra job per scene. Disable the plugin if you only want the bulk task and don't want those jobs. `Generate` itself doesn't fire `Scene.Update.Post`, so a regenerated preview is re-flattened on that scene's next update or the next bulk run.
+
+The hook obeys all the same plugin settings as the bulk task (`dryRun`, `defaultFov`, segment shape, etc.) — they're shared, so tuning one tunes both.
 
 ## Tag-driven strategy
 
@@ -104,8 +118,10 @@ Without any modifier tags, a VR/AR-only scene is assumed to be **SBS + equirecta
 |---|---|---|---|
 | `dryRun` | boolean | `false` | Print per-scene plan only. |
 | `reprocess` | boolean | `false` | Re-run on previews already marked as flattened. |
+| `autoFlatten` | boolean | `false` | Enable the `Scene.Update.Post` hook. |
 | `limit` | number | `0` | Cap scenes per run (0 = no cap). Use a small number for initial test passes. |
-| `workers` | number | `2` | Parallel ffmpeg jobs. ffmpeg is CPU-heavy; don't set this higher than ~half your cores. |
+| `workers` | number | `1` | Scenes processed in parallel. Each worker holds >1 GB decoder state on 4K/8K source — default 1 avoids OOM on default-sized Stash containers. Raise to 2–3 only with 16+ GB free RAM. |
+| `ffmpegThreads` | number | `4` | `-threads N` cap on ffmpeg's internal parallelism. Set 0 to let ffmpeg auto-pick. |
 | `virtualRealityTag` | string | `Virtual Reality` | |
 | `augmentedRealityTag` | string | `Augmented Reality` | Blank = ignore AR scenes. |
 | `fisheyeTag` | string | `Fisheye` | |
@@ -113,27 +129,25 @@ Without any modifier tags, a VR/AR-only scene is assumed to be **SBS + equirecta
 | `fov180Tag` / `fov190Tag` / `fov200Tag` / `fov360Tag` | string | `180°` / `190°` / `200°` / `360°` | |
 | `defaultFov` | number | `180` | Used when no FOV tag is present. |
 | `defaultProjection` | string | `equirect` | `equirect` / `fisheye` / `flat`. `flat` skips reprojection (crops one eye only). |
-| `outputHFov` / `outputVFov` | number | `90` / `90` | Horizontal/vertical FOV of the flattened output in degrees. |
-| `ffmpegBin` / `ffprobeBin` | string | `ffmpeg` / `ffprobe` | Override if not on PATH. |
+| `outputHFov` / `outputVFov` | number | `120` / `90` | Horizontal/vertical FOV of the flattened output in degrees. |
 | `outputWidth` / `outputHeight` | number | `960` / `720` | Pixel dimensions of the flattened preview after scaling. |
+| `ffmpegBin` / `ffprobeBin` | string | `ffmpeg` / `ffprobe` | Override if not on PATH. |
 | `segments` | number | `0` (= inherit) | Number of short clips stitched together. `0` inherits Stash's own `previewSegments` config (typically 12). |
 | `segmentDuration` | number | `0` (= inherit) | Duration of each segment in seconds. `0` inherits Stash's `previewSegmentDuration` (typically 0.75s). |
-| `crf` | number | `18` | x264 CRF for the re-encoded mp4. Lower = bigger + sharper. 18 is near-visually-lossless. |
-| `preset` | string | `medium` | x264 preset. `medium` balances quality vs. speed for source-based flattening; `slower` gains a little compression efficiency for ~2× encode time. |
-| `workers` | number | `1` | Scenes processed in parallel. Each worker decodes a 4K/8K source and can hold >1 GB of decoder state. **Default 1** to avoid OOM on default-sized Stash containers. Raise to 2–3 on hosts with 16+ GB free RAM. |
-| `ffmpegThreads` | number | `4` | `-threads N` cap on ffmpeg's internal parallelism. Default 4 keeps 8K HEVC decode ≤~1 GB RSS. Set 0 to let ffmpeg auto-pick (can spike memory on high-core hosts). |
+| `crf` | number | `18` | x264 CRF. Lower = bigger + sharper. 18 is near-visually-lossless. |
+| `preset` | string | `medium` | x264 preset. `slower` gains a little compression efficiency for ~2× encode time. |
 
 ## Idempotency
 
-After flattening a preview, the plugin writes a zero-byte sidecar next to it — e.g. `abc123.mp4.vr_flat_v2` alongside `abc123.mp4`. On re-run, any preview with a sidecar is skipped unless **Reprocess** is enabled.
+After flattening a preview, the plugin writes a zero-byte sidecar next to it — e.g. `abc123.mp4.vr_flat_v2` alongside `abc123.mp4`. On re-run, the sidecar is treated as a "skip this preview" marker.
 
-Stash's Generate task overwrites the preview but leaves the sidecar behind; that gives you a false-positive "already flattened" skip. **After running Generate, either turn on Reprocess for one flatten pass, or delete `*.vr_flat_v2` from the generated directory first.**
+The marker check is **mtime-aware**: a preview is considered "still flattened" only when the marker's mtime is `>=` the preview file's mtime (with a 2-second slack for filesystem rounding). When Stash's `Generate → Preview` task overwrites a flattened preview, the new file's mtime jumps past the marker's, and both the bulk task and the hook see it as "needs re-flatten" on the next run automatically. **Reprocess** is therefore only needed for cases like changing `outputHFov` and wanting to re-encode previews that look fine on disk.
 
 (Upgrading from v0.2 or earlier: the old `.vr_flat` markers are intentionally ignored by v0.3+, so an upgrade triggers a fresh source-based re-flatten on the next run.)
 
 ## Caveats
 
-- **Regenerate overwrites you.** Stash's "Generate → Preview" task rewrites the preview from source without this plugin's filter chain. Re-run the plugin afterward to re-flatten.
+- **Regenerate overwrites you, but is now self-healing.** Stash's "Generate → Preview" task rewrites the preview from source without this plugin's filter chain. The next run of this plugin (manually, or via the hook on the next `Scene.Update.Post`) detects the stale marker via mtime and re-flattens automatically.
 - **Scrubber sprite (the thumbnail strip) and screenshot (single-frame cover) are not touched.** The scrubber will still display SBS thumbnails. If you want those fixed too, that's a follow-up.
 - **Tag hygiene matters.** A scene marked "Virtual Reality" but actually encoded flat 2D will get cropped in half. Use Dry Run first on a new library to spot outliers via the filter-usage breakdown.
 - **Fisheye + higher-FOV combos:** the plugin passes `ih_fov=iv_fov=<tag>` to `v360`. Lenses with a non-square FOV (e.g. 200° horizontal / 180° vertical) aren't represented in StashDB tags and will be slightly off — usable, but not perfect.
