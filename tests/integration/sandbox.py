@@ -47,6 +47,13 @@ class StashSandbox:
             raise StashSandboxError("docker not available")
         self._compose("up", "-d", "--wait")
         self._wait_for_graphql(timeout=timeout)
+        # Stash doesn't create these in a fresh volume, and the preview and
+        # screenshot generators fail without them.
+        self.exec(
+            "mkdir", "-p",
+            "/root/.stash/generated/tmp",
+            "/root/.stash/generated/screenshots",
+        )
 
     def stop(self) -> None:
         try:

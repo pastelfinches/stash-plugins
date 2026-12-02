@@ -41,7 +41,7 @@ def plugins_installed(sandbox, client):
     the on-demand convert task in isolation. The Scene.Update.Post hook would
     otherwise fire during WEBP seeding (and during any subsequent sceneUpdate
     in the shared session sandbox), pre-converting covers before assertions
-    can run. Hook behaviour is covered by `test_hook_mode.py`.
+    can run. Hook behaviour is covered by `test_webp_to_jpeg_hook.py`.
     """
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)

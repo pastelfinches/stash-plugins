@@ -110,8 +110,6 @@ def vr_tag_id(client) -> str:
 def preview_path(client, sandbox, seeded_scene, plugin_installed) -> str:
     """Generate a preview for the seeded scene and return its path in the container."""
     scene_id = seeded_scene["id"]
-    # A fresh sandbox has no generated/tmp dir, and Stash's generator needs it.
-    sandbox.exec("mkdir", "-p", "/root/.stash/generated/tmp", "/root/.stash/generated/screenshots")
     _set_tags(client, scene_id, [])
     _configure(client, {"autoFlatten": False})
     job = client.gql(
