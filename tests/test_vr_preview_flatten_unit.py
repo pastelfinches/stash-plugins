@@ -377,6 +377,36 @@ class TestMarkersAndDiscovery:
         # No marker exists — should not raise
         vpf.clear_marker(src)
 
+    def test_marker_goes_stale_when_preview_overwritten(self, tmp_path: Path):
+        """Stash's Generate task overwrites the preview but leaves the
+        marker — is_marked must report stale so the next run re-flattens
+        without forcing the user to toggle Reprocess."""
+        import os
+
+        src = tmp_path / "abc.mp4"
+        src.touch()
+        vpf.write_marker(src)
+        assert vpf.is_marked(src) is True
+
+        # Simulate Stash regenerating the preview after we marked it:
+        # bump the preview mtime past the marker's mtime.
+        marker = src.parent / f"{src.name}{vpf.MARKER_SUFFIX}"
+        future = marker.stat().st_mtime + 5
+        os.utime(src, (future, future))
+
+        assert vpf.is_marked(src) is False
+        assert marker.exists()  # marker file itself still there
+
+    def test_legacy_v02_marker_is_ignored(self, tmp_path: Path):
+        """v0.1/v0.2 flattened Stash's downsampled preview and wrote
+        `.vr_flat`. v0.3+ must not honor it, so upgraded scenes re-flatten
+        from source."""
+        assert vpf.MARKER_SUFFIX == ".vr_flat_v2"
+        src = tmp_path / "old.mp4"
+        src.touch()
+        (tmp_path / "old.mp4.vr_flat").touch()
+        assert vpf.is_marked(src) is False
+
     def test_find_preview_files_matches_any_hash(self, tmp_path: Path):
         scene = {
             "files": [
