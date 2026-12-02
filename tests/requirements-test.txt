@@ -5,4 +5,5 @@ Pillow>=10.0.0
 stashapp-tools
 PyYAML>=6.0
 ruff>=0.15
-pyright>=1.1.408
+# Pinned so local and CI type-check agree; bump deliberately.
+pyright==1.1.414

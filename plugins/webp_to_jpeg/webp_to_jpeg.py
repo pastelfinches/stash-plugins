@@ -226,6 +226,8 @@ def fetch_all_scene_ids(stash: StashInterface) -> list[str]:
             query,
             {"filter": {"per_page": per_page, "page": page, "sort": "id", "direction": "ASC"}},
         )
+        if not data:
+            raise RuntimeError(f"findScenes returned no data for page {page}")
         batch = data["findScenes"]["scenes"]
         ids.extend(s["id"] for s in batch)
         if len(batch) < per_page:
