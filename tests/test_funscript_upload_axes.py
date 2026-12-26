@@ -414,3 +414,66 @@ class TestListMode:
             payload, code = _run(fsu.main)
         assert code == 0, payload
         assert payload["output"]["scene_id"] == "7"
+
+
+# ---------------------------------------------------------------------------
+# Video names that end in an axis suffix
+# ---------------------------------------------------------------------------
+
+
+class TestOtherVideos:
+    @pytest.fixture
+    def turn(self, tmp_path: Path) -> Path:
+        """Turn.mp4 and Turn.left.mp4 in one folder, each with a main script."""
+        for stem in ("Turn", "Turn.left"):
+            (tmp_path / f"{stem}.mp4").write_bytes(b"\0")
+            (tmp_path / f"{stem}.funscript").write_bytes(_script())
+        return tmp_path
+
+    def test_a_file_named_like_the_video_is_the_main_script(self):
+        assert fsu.parse_upload_name("Turn.left.funscript", "Turn.left") == "L0"
+        assert fsu.parse_upload_name("turn.LEFT.funscript", "Turn.left") == "L0"
+        assert fsu.parse_upload_name("Turn.left.roll.funscript", "Turn.left") == "R1"
+        assert fsu.parse_upload_name("Turn.left.funscript", "Turn") == "L2"
+
+    def test_the_other_videos_script_is_not_a_sibling(self, turn: Path):
+        assert fsu.list_siblings(turn / "Turn.funscript") == {"L0": turn / "Turn.funscript"}
+
+    def test_a_real_sway_script_still_is(self, turn: Path):
+        (turn / "Turn.left.mp4").unlink()
+        assert fsu.list_siblings(turn / "Turn.funscript")["L2"] == turn / "Turn.left.funscript"
+
+    def test_an_upload_leaves_the_other_videos_script_alone(
+        self, turn: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        other = turn / "Turn.left.funscript"
+        before = other.read_bytes()
+        args = {
+            "scene_id": "7",
+            "files": [
+                {"name": "x.sway.funscript", "payload_b64": _b64(_script(5)), "overwrite": True}
+            ],
+        }
+        fsu.run_upload(_stash_for(turn / "Turn.mp4"), args, _settings())
+        out = json.loads(capsys.readouterr().out)["output"]
+        assert out["files"][0]["target"] == str(turn / "Turn.sway.funscript")
+        assert other.read_bytes() == before
+
+    def test_the_next_suffix_is_used_when_the_name_is_taken(self, turn: Path):
+        (turn / "Turn.sway.mkv").write_bytes(b"\0")
+        target = fsu.plan_target(turn / "Turn.funscript", "L2", {})
+        assert target == turn / "Turn.l2.funscript"
+
+    def test_no_free_name_is_an_error(self, turn: Path):
+        for alias in ("sway", "l2"):
+            (turn / f"Turn.{alias}.mp4").write_bytes(b"\0")
+        with pytest.raises(fsu.UploadError, match="another video"):
+            fsu.plan_target(turn / "Turn.funscript", "L2", {})
+
+    def test_the_main_script_of_a_video_with_a_suffix_name(
+        self, turn: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        args = {"scene_id": "7", "names": ["Turn.left.funscript"]}
+        fsu.run_list(_stash_for(turn / "Turn.left.mp4"), args)
+        plan = json.loads(capsys.readouterr().out)["output"]["plan"][0]
+        assert (plan["axis"], plan["target"]) == ("L0", str(turn / "Turn.left.funscript"))

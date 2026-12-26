@@ -58,6 +58,8 @@ The destination name comes from the **scene video's basename**. The uploaded fil
 
 For a video at `/data/MyScene.mp4`, uploading `download.roll.funscript` writes `/data/MyScene.roll.funscript`. If the scene already has a file for that axis under another recognized suffix (such as `MyScene.R1.funscript`), the upload replaces that file in place instead of adding a second roll script.
 
+Some video names end in one of these suffixes. For `Turn.left.mp4`, a file named `Turn.left.funscript` is the main script. If `Turn.mp4` is in the same folder, the plugin doesn't treat that file as its sway script. When the usual name for an axis belongs to another video, the plugin writes the next recognized suffix, such as `Turn.l2.funscript`.
+
 Stash reads only the main script. Uploading axis files alone writes them without a rescan or heatmap generation.
 
 ## Generate heatmap after upload

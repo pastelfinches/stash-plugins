@@ -356,6 +356,10 @@ _AXIS_BY_SUFFIX: dict[str, str] = {
 }
 _CANONICAL_SUFFIX: dict[str, str | None] = {axis: canon for axis, canon, _ in AXES}
 _FUNSCRIPT_EXT = ".funscript"
+# Stash's default video extensions.
+_VIDEO_EXTS = frozenset(
+    ".m4v .mp4 .mov .wmv .avi .mpg .mpeg .rmvb .rm .flv .asf .mkv .webm .f4v".split()
+)
 
 
 def axis_for_suffix(suffix: str) -> str | None:
@@ -363,16 +367,19 @@ def axis_for_suffix(suffix: str) -> str | None:
     return _AXIS_BY_SUFFIX.get(suffix.lower())
 
 
-def parse_upload_name(filename: str) -> str:
+def parse_upload_name(filename: str, video_stem: str = "") -> str:
     """Return the axis id the uploaded *filename* targets.
 
     Only the basename counts. The last dot-segment before ``.funscript`` is
     looked up in ``AXES``; anything unknown (or no segment at all) is the
-    main stroke script.
+    main stroke script. A file named exactly like the video is the main
+    script, also when the video's own name ends in a suffix (``Turn.left``).
     """
     base = filename.replace("\\", "/").rsplit("/", 1)[-1]
     if base.lower().endswith(_FUNSCRIPT_EXT):
         base = base[: -len(_FUNSCRIPT_EXT)]
+    if video_stem and base.lower() == video_stem.lower():
+        return MAIN_AXIS
     if "." not in base:
         return MAIN_AXIS
     return axis_for_suffix(base.rsplit(".", 1)[1]) or MAIN_AXIS
@@ -386,18 +393,33 @@ def axis_target_path(main_target: Path, axis: str) -> Path:
     return main_target.parent / f"{main_target.stem}.{suffix}{_FUNSCRIPT_EXT}"
 
 
+def _other_video_stems(main_target: Path) -> set[str]:
+    """Stems of the other videos in the directory of *main_target*.
+
+    ``Turn.left.funscript`` is the main script of ``Turn.left.mp4`` if that
+    video exists, and not the sway script of ``Turn.mp4``.
+    """
+    try:
+        entries = list(main_target.parent.iterdir())
+    except OSError:
+        return set()
+    stems = {e.stem for e in entries if e.suffix.lower() in _VIDEO_EXTS}
+    return stems - {main_target.stem}
+
+
 def list_siblings(main_target: Path) -> dict[str, Path]:
     """Map axis id -> existing script path for the scene of *main_target*.
 
     Looks at ``<stem>.funscript`` and ``<stem>.<suffix>.funscript`` in the
     video directory. The stem match is exact; the suffix match ignores case.
     When several files name the same axis, the canonical name wins, then
-    the alphabetically first.
+    the alphabetically first. Main scripts of other videos are left out.
     """
     found: dict[str, Path] = {}
     if main_target.is_file():
         found[MAIN_AXIS] = main_target
     prefix = main_target.stem + "."
+    others = _other_video_stems(main_target)
     try:
         entries = sorted(main_target.parent.iterdir())
     except OSError:
@@ -414,6 +436,8 @@ def list_siblings(main_target: Path) -> dict[str, Path]:
             # A ".stroke.funscript" sibling is not what Stash reads; the
             # main script is always <stem>.funscript.
             continue
+        if entry.stem in others:
+            continue
         if axis not in found or entry == axis_target_path(main_target, axis):
             found[axis] = entry
     return found
@@ -424,11 +448,23 @@ def plan_target(main_target: Path, axis: str, siblings: dict[str, Path]) -> Path
 
     An existing sibling for the axis is replaced in place (so ``.R1`` stays
     ``.R1`` and no second roll file appears); otherwise the canonical name
-    is used.
+    is used. If that name belongs to another video, the axis's next
+    recognised suffix is used instead.
     """
     if axis == MAIN_AXIS:
         return main_target
-    return siblings.get(axis) or axis_target_path(main_target, axis)
+    if axis in siblings:
+        return siblings[axis]
+    canonical = axis_target_path(main_target, axis)
+    others = _other_video_stems(main_target)
+    aliases = next(a for ax, _canon, a in AXES if ax == axis)
+    names = [canonical.name]
+    names += [f"{main_target.stem}.{alias}{_FUNSCRIPT_EXT}" for alias in aliases]
+    for name in names:
+        target = main_target.parent / name
+        if target.stem not in others:
+            return target
+    raise UploadError(f"every file name for axis {axis} belongs to another video")
 
 
 # ---------------------------------------------------------------------------
@@ -573,7 +609,6 @@ def _do_upload(
     generate_after: bool = bool(settings.get("generateAfterUpload", False))
 
     # 1. Decode and validate every file before touching the disk.
-    seen_axes: dict[str, str] = {}
     for entry in entries:
         name = entry["name"]
         try:
@@ -583,7 +618,15 @@ def _do_upload(
         ok, reason = validate_funscript(entry["payload"], max_bytes)
         if not ok:
             raise UploadError(f"{name}: invalid funscript: {reason}")
-        axis = MAIN_AXIS if legacy else parse_upload_name(name)
+    log.progress(0.25)
+
+    # 2. Resolve axes and destinations from the scene's primary file.
+    scene, main_target = _resolve_main_target(stash, scene_id)
+    already_interactive: bool = bool(scene.get("interactive"))
+    seen_axes: dict[str, str] = {}
+    for entry in entries:
+        name = entry["name"]
+        axis = MAIN_AXIS if legacy else parse_upload_name(name, main_target.stem)
         if axis in seen_axes:
             raise UploadError(
                 f"{name} and {seen_axes[axis]} both target axis {axis} — upload one of them"
@@ -591,11 +634,6 @@ def _do_upload(
         seen_axes[axis] = name
         entry["axis"] = axis
         log.info(f"Scene {scene_id}: {name} ({len(entry['payload'])} bytes) -> axis {axis}")
-    log.progress(0.25)
-
-    # 2. Resolve destinations from the scene's primary file.
-    scene, main_target = _resolve_main_target(stash, scene_id)
-    already_interactive: bool = bool(scene.get("interactive"))
     siblings = list_siblings(main_target)
     for entry in entries:
         target = plan_target(main_target, entry["axis"], siblings)
@@ -731,8 +769,11 @@ def run_list(stash: StashInterface, args: dict[str, Any]) -> None:
     plan = []
     for raw in raw_names:
         name = str(raw)
-        axis = parse_upload_name(name)
-        target = plan_target(main_target, axis, siblings)
+        axis = parse_upload_name(name, main_target.stem)
+        try:
+            target = plan_target(main_target, axis, siblings)
+        except UploadError as e:
+            _fail(f"{name}: {e}", e.code)
         plan.append(
             {
                 "name": name,
